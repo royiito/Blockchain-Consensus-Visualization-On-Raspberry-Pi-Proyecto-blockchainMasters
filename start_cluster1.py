@@ -1,33 +1,20 @@
 """
 start_cluster.py
 ================
-Arranca TODO el clúster desde UNA sola terminal, con regla de
-TODO-O-NADA: si un solo nodo falla, no se inicia ninguno.
+Arranca el clúster dinámico de Raspberry Pi.
 
-Secuencia:
-  1. VERIFICACIÓN (paralela) de todos los nodos:
-       - puerto 22 abierto
-       - login SSH correcto
-       - existe el venv BlockchainInABoxN
-       - existe server.py
-     Si CUALQUIER nodo falla -> se aborta y no se levanta nada.
-  2. ARRANQUE simultáneo de server.py en todos los nodos.
-  3. CONFIRMACIÓN: si algún server.py muere en los primeros segundos,
-     se detiene el clúster completo.
-  4. Ctrl+C cierra el cluster completo.
-
-Los nodos objetivo son, por defecto, los que aparecen en
-connections_dict de network_struc.json (la topología real).
-
-Uso:
-    python start_cluster.py
-    python start_cluster.py --topology-only
-    python start_cluster.py --nodes mypi1 mypi2 mypi3
-    python start_cluster.py --app
+Manejo de tolerancia a fallos:
+  1. Escanea todos los nodos configurados en network_struc.json.
+  2. Filtra e informa cuáles Raspberry Pi están disponibles y cuáles caídas.
+  3. Adapta la topología (connections_dict) considerando ÚNICAMENTE las Pis encendidas.
+  4. Sincroniza la nueva estructura de red en los nodos activos.
+  5. Arranca el cluster sin la regla de 'todo o nada'.
+  6. Si un nodo se cae durante la ejecución, el resto continúa trabajando.
 """
 
 import argparse
 import json
+import math
 import os
 import re
 import socket
@@ -40,9 +27,9 @@ from concurrent.futures import ThreadPoolExecutor
 import paramiko
 
 
-# ── Colores ────────────────────────────────────────────────────────
+# ── Colores para la consola ───────────────────────────────────────
 if os.name == "nt":
-    os.system("")  # habilita ANSI en la consola de Windows
+    os.system("")  # Habilita ANSI en la consola de Windows
 
 GREEN, RED, YELLOW, CYAN, GRAY = (
     "\033[92m", "\033[91m", "\033[93m", "\033[96m", "\033[90m",
@@ -56,8 +43,7 @@ NODE_COLORS = [
 ]
 
 PRINT_LOCK = threading.Lock()
-
-GRACE_SECONDS = 5  # margen para detectar un server.py que muere al nacer
+GRACE_SECONDS = 5  # Margen para evaluar el arranque inicial
 
 
 def log(tag, msg, colour=CYAN):
@@ -74,6 +60,11 @@ def load_config():
         return json.load(f)
 
 
+def save_config(config_data):
+    with open(os.path.join(SCRIPT_DIR, "network_struc.json"), "w") as f:
+        json.dump(config_data, f, indent=4)
+
+
 def node_number(hostname):
     m = re.search(r"(\d+)$", hostname)
     return int(m.group(1)) if m else None
@@ -83,7 +74,39 @@ def venv_name(hostname):
     return f"BlockchainInABox{node_number(hostname)}"
 
 
-# ── Fase 1: verificación ───────────────────────────────────────────
+# ── Generador Dinámico de Topología ───────────────────────────────
+def generate_topology_connections(topo_type, hostnames):
+    hosts = sorted(hostnames)
+    n = len(hosts)
+    conns = {h: [] for h in hosts}
+
+    if n == 0:
+        return conns
+
+    if topo_type == "circle":
+        for i in range(n):
+            conns[hosts[i]].append(hosts[(i + 1) % n])
+
+    elif topo_type == "star":
+        center = hosts[0]
+        conns[center] = hosts[1:]
+        for i in range(1, n):
+            conns[hosts[i]].append(center)
+
+    elif topo_type == "grid":
+        cols = math.ceil(math.sqrt(n))
+        for i in range(n):
+            if (i + 1) % cols != 0 and (i + 1) < n:
+                conns[hosts[i]].append(hosts[i + 1])
+                conns[hosts[i + 1]].append(hosts[i])
+            if (i + cols) < n:
+                conns[hosts[i]].append(hosts[i + cols])
+                conns[hosts[i + cols]].append(hosts[i])
+
+    return conns
+
+
+# ── Fase 1: Verificación SSH (Preflight) ──────────────────────────
 def find_address(hostname, timeout=1.5):
     for target in (f"{hostname}.local", hostname):
         try:
@@ -95,10 +118,6 @@ def find_address(hostname, timeout=1.5):
 
 
 def preflight(hostname, username, password):
-    """
-    Verifica un nodo sin arrancar nada.
-    Devuelve (client, address) si todo está listo, o (None, motivo).
-    """
     if node_number(hostname) is None:
         return None, "nombre de host sin número de nodo"
 
@@ -111,7 +130,7 @@ def preflight(hostname, username, password):
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         client.connect(
             address, port=22, username=username, password=password,
-            timeout=10, banner_timeout=15, auth_timeout=15,
+            timeout=5, banner_timeout=10, auth_timeout=10,
             allow_agent=False, look_for_keys=False,
         )
     except paramiko.AuthenticationException:
@@ -122,7 +141,7 @@ def preflight(hostname, username, password):
     venv = venv_name(hostname)
     check = f"test -f {venv}/bin/activate && test -f server.py"
     try:
-        _, stdout, _ = client.exec_command(check, timeout=15)
+        _, stdout, _ = client.exec_command(check, timeout=10)
         if stdout.channel.recv_exit_status() != 0:
             client.close()
             return None, f"falta {venv}/bin/activate o server.py en el home"
@@ -133,7 +152,18 @@ def preflight(hostname, username, password):
     return client, address
 
 
-# ── Fase 2: arranque ───────────────────────────────────────────────
+# ── Sincronizar network_struc.json en cada Pi disponible ─────────
+def sync_config_to_node(entry, local_config_path):
+    client = entry["client"]
+    try:
+        sftp = client.open_sftp()
+        sftp.put(local_config_path, "network_struc.json")
+        sftp.close()
+    except Exception as e:
+        log(entry["host"], f"Error actualizando network_struc.json: {e}", YELLOW)
+
+
+# ── Fase 2: Ejecución remota ──────────────────────────────────────
 def stream_output(channel, hostname, colour):
     prefix = f"{colour}{BOLD}[{hostname:>8}]{RESET}"
     try:
@@ -149,11 +179,6 @@ def stream_output(channel, hostname, colour):
                     for line in data.splitlines():
                         print(f"{prefix} {YELLOW}{line}{RESET}", flush=True)
             time.sleep(0.2)
-        rest = channel.recv(65536)
-        if rest:
-            with PRINT_LOCK:
-                for line in rest.decode("utf-8", "replace").splitlines():
-                    print(f"{prefix} {line}", flush=True)
     except Exception:
         pass
 
@@ -192,56 +217,34 @@ def shutdown(connections, app_process=None):
 # ── Main ───────────────────────────────────────────────────────────
 def main():
     ap = argparse.ArgumentParser(
-        description="Arranca el clúster de Raspberry Pi (todo o nada)."
+        description="Arranca el clúster tolerante a fallos de Raspberry Pi."
     )
     ap.add_argument("--nodes", nargs="+", help="Subconjunto explícito de nodos")
-    ap.add_argument("--topology-only", action="store_true",
-                    help="Usar solo los nodos cableados en connections_dict")
     ap.add_argument("--app", action="store_true",
-                    help="Lanzar tambien app.py al final (por defecto NO)")
+                    help="Lanzar también app.py al final")
     args = ap.parse_args()
 
     cfg = load_config()
     username = cfg.get("universal_username", "raspberry-node")
     password = cfg.get("universal_password", "")
+    all_configured_hostnames = cfg.get("hostnames", [])
+    network_type = cfg.get("network_type", "circle")
 
-    if args.nodes:
-        hostnames = args.nodes
-    elif args.topology_only:
-        hostnames = list(cfg.get("connections_dict", {}).keys()) \
-                    or cfg.get("hostnames", [])
-    else:
-        hostnames = cfg.get("hostnames", [])
-
-    # Aviso: nodos encendidos pero sin conexiones definidas en la topología
-    wired = set(cfg.get("connections_dict", {}).keys())
-    if wired:
-        sueltos = [h for h in hostnames if h not in wired]
-    else:
-        sueltos = []
+    hostnames = args.nodes if args.nodes else all_configured_hostnames
 
     if not hostnames:
         log("MAIN", "No hay nodos configurados en network_struc.json.", RED)
         sys.exit(1)
 
-    colours = {h: NODE_COLORS[i % len(NODE_COLORS)]
-               for i, h in enumerate(hostnames)}
-
     print()
     print(SEP)
-    print(f"{BOLD}  ARRANQUE DEL CLÚSTER BLOCKCHAIN{RESET}")
-    print(f"  Nodos requeridos: {len(hostnames)}   Usuario: {username}")
-    print(f"  {GRAY}Modo todo-o-nada: si uno falla, no arranca ninguno.{RESET}")
+    print(f"{BOLD}  ARRANQUE DEL CLÚSTER BLOCKCHAIN (TOLERANTE A FALLOS){RESET}")
+    print(f"  Nodos a escanear: {len(hostnames)} | Tipo red: {network_type}")
     print(SEP)
     print()
 
-    if sueltos:
-        log("MAIN", f"Sin conexiones en connections_dict: {', '.join(sueltos)}", YELLOW)
-        log("MAIN", "Van a minar aislados. Revisa la topología.", YELLOW)
-        print()
-
-    # ── Fase 1 ─────────────────────────────────────────────────────
-    log("MAIN", f"Verificando {len(hostnames)} nodos en paralelo …")
+    # ── Fase 1: Escaneo y Verificación ─────────────────────────────
+    log("MAIN", f"Escaneando {len(hostnames)} nodos en paralelo …")
 
     ready, broken = [], []
     with ThreadPoolExecutor(max_workers=len(hostnames)) as pool:
@@ -257,54 +260,50 @@ def main():
                 log(hostname, f"listo  {GRAY}({info}){RESET}", GREEN)
             else:
                 broken.append((hostname, info))
-                log(hostname, info, RED)
+                log(hostname, f"omitido  {GRAY}({info}){RESET}", YELLOW)
 
-    if broken:
+    # Evaluar si hay nodos disponibles
+    if not ready:
         print()
         print(SEP)
-        print(f"{RED}{BOLD}  ABORTADO — {len(broken)} de {len(hostnames)} nodos no están listos{RESET}")
+        print(f"{RED}{BOLD}  ABORTADO — Ningún nodo respondió correctamente.{RESET}")
         print(SEP)
-        for h, reason in sorted(broken):
-            print(f"    {RED}✘{RESET} {h:<8} {GRAY}{reason}{RESET}")
-        print()
-        print(f"  {YELLOW}No se inició ningún servidor.{RESET}")
-        print(f"  {GRAY}Corrige los nodos de arriba y vuelve a ejecutar.{RESET}")
-        print(SEP)
-        print()
-        shutdown(ready)
         sys.exit(1)
 
+    # ── Ajuste dinámico de topología ──────────────────────────────
+    active_hostnames = [e["host"] for e in ready]
+    new_connections = generate_topology_connections(network_type, active_hostnames)
+
+    cfg["hostnames"] = active_hostnames
+    cfg["connections_dict"] = new_connections
+    
+    local_cfg_path = os.path.join(SCRIPT_DIR, "network_struc.json")
+    save_config(cfg)
+
     print()
-    log("MAIN", f"{len(ready)}/{len(hostnames)} nodos verificados. Arrancando …", GREEN)
+    print(SEP)
+    print(f"{GREEN}{BOLD}  NODOS ACTIVOS: {len(ready)} / {len(hostnames)}{RESET}")
+    if broken:
+        print(f"  {YELLOW}Nodos omitidos/caídos: {', '.join([h for h, _ in broken])}{RESET}")
+    print(SEP)
     print()
 
-    # ── Fase 2 ─────────────────────────────────────────────────────
+    log("MAIN", "Sincronizando topología con los nodos activos ...")
+    for entry in ready:
+        sync_config_to_node(entry, local_cfg_path)
+
+    # ── Fase 2: Arranque de servidores ────────────────────────────
+    colours = {h: NODE_COLORS[i % len(NODE_COLORS)] for i, h in enumerate(active_hostnames)}
+    log("MAIN", f"Arrancando server.py en los {len(ready)} nodos listos …", GREEN)
+
     for entry in ready:
         entry["channel"], entry["thread"] = launch_server(
             entry["client"], entry["host"], colours[entry["host"]]
         )
 
-    # ── Fase 3: confirmar que ninguno murió al arrancar ────────────
     time.sleep(GRACE_SECONDS)
-    died = [e["host"] for e in ready if e["channel"].exit_status_ready()]
 
-    if died:
-        print()
-        print(SEP)
-        print(f"{RED}{BOLD}  ABORTADO — server.py terminó en: {', '.join(sorted(died))}{RESET}")
-        print(f"  {YELLOW}Se detiene el clúster completo.{RESET}")
-        print(SEP)
-        print()
-        shutdown(ready)
-        sys.exit(1)
-
-    print()
-    print(SEP)
-    print(f"{GREEN}{BOLD}  CLÚSTER ARRIBA — {len(ready)} nodos corriendo{RESET}")
-    print(SEP)
-    print()
-
-    # ── app.py ─────────────────────────────────────────────────────
+    # ── Lanzar app.py si se solicita ──────────────────────────────
     app_process = None
     if args.app:
         app_path = os.path.join(SCRIPT_DIR, "app.py")
@@ -312,27 +311,26 @@ def main():
             log("MAIN", "Iniciando app.py …")
             app_process = subprocess.Popen([sys.executable, app_path], cwd=SCRIPT_DIR)
             log("MAIN", f"app.py corriendo (PID {app_process.pid})", GREEN)
-        else:
-            log("MAIN", "app.py no encontrado, se omite.", YELLOW)
 
-    log("MAIN", "Ctrl+C para detener todo.", CYAN)
+    log("MAIN", "SISTEMA OPERATIVO. Presiona Ctrl+C para detener.", CYAN)
 
-    # ── Vigilancia: si un nodo se cae, se cierra el clúster ────────
+    # ── Vigilancia Tolerante a Fallos ──────────────────────────────
     try:
         while True:
             time.sleep(1)
-            fallen = [e["host"] for e in ready if e["channel"].exit_status_ready()]
-            if fallen:
-                print()
-                log("MAIN", f"Nodo(s) caído(s): {', '.join(sorted(fallen))}", RED)
-                log("MAIN", "Deteniendo el clúster completo …", YELLOW)
-                shutdown(ready, app_process)
-                sys.exit(1)
+            for entry in list(ready):
+                if entry["channel"].exit_status_ready():
+                    log("ALERTA", f"El nodo {entry['host']} se desconectó o finalizó.", RED)
+                    ready.remove(entry)
+
+            if not ready:
+                log("MAIN", "Todos los nodos activos se han desconectado.", RED)
+                break
     except KeyboardInterrupt:
         print()
-        log("MAIN", "Cerrando …", YELLOW)
+        log("MAIN", "Cerrando clúster ...", YELLOW)
         shutdown(ready, app_process)
-        log("MAIN", "Todo cerrado.", GREEN)
+        log("MAIN", "Todo cerrado correctamente.", GREEN)
 
 
 if __name__ == "__main__":

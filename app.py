@@ -114,6 +114,8 @@ def update_ip_addresses_in_html(html_file, ip_dict):
         f.write(updated_html_content)
 
 
+#ignorar nodos caídos rápidamente
+#Se aplica timeout rápido o pasarle la lista de nodos activos confirmados para no perder tiempo intentando conectar a IPs inactivas:
 def copy_file_to_raspberry_pis(hostnames, password, local_file_path, remote_file_path):
     ip_dict = {}
     try:
@@ -121,28 +123,20 @@ def copy_file_to_raspberry_pis(hostnames, password, local_file_path, remote_file
             ip_dict = json.load(f)
     except:
         pass
-    try:
-        for hostname in hostnames:
-            target_ip = ip_dict.get(hostname, hostname)
-            #Create an SSH client
-            ssh_client = paramiko.SSHClient()
-            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
-            #Connect to the Raspberry Pi using SSH
-            ssh_client.connect(target_ip, username="raspberry-node", password=password)
-            time.sleep(1)
-
-            #Use SCP to copy the file to the Pis
+    for hostname in hostnames:
+        target_ip = ip_dict.get(hostname, hostname)
+        ssh_client = paramiko.SSHClient()
+        ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            # Timeout explícito corto para no congelar el script
+            ssh_client.connect(target_ip, username="raspberry-node", password=password, timeout=3)
             with SCPClient(ssh_client.get_transport()) as scp:
                 scp.put(local_file_path, remote_file_path)
-                
-            # Close the SSH session
             ssh_client.close()
-
             print(f"File copied to {hostname} ({target_ip}) successfully.")
-    except Exception as e:
-        print(f"Error: {e}")
-
+        except Exception as e:
+            print(f"Skipping {hostname} ({target_ip}): Node unreachable ({e})")
 
 if __name__ == '__main__':
     script_dir = os.path.dirname(__file__)
