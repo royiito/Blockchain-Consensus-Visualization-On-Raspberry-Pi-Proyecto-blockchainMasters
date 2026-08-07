@@ -218,69 +218,43 @@ def get_right_chain_id():
 
 
 #12) Increase ChainId by one (unique identifier of Ethereum Network)
+# Captura excepciones individualmente para cada nodo en la iteración.
 def update_chain_id_on_pis(pi_hostnames, pi_username, pi_password, file_path):
     chain_id_info = {}
+    for hostname in pi_hostnames:
+        try:
+            ssh_client = paramiko.SSHClient()
+            ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            full_hostname = hostname
+            ip_address = get_ip_from_hostname(full_hostname)
+            
+            # Conexión con timeout corto
+            ssh_client.connect(ip_address, username=pi_username, password=pi_password, timeout=3)
+            chain_id = read_chain_id(ssh_client, file_path)
+            if chain_id is not None:
+                chain_id_info[full_hostname] = chain_id
+            ssh_client.close()
+        except Exception as e:
+            print(f"Node {hostname} unreachable during chain_id check: {e}")
+            continue
 
-    try:
-        for hostname in pi_hostnames:
+    max_chain_id = max(chain_id_info.values(), default=None)
+    if max_chain_id is not None:
+        new_chain_id = max_chain_id + 1
+        for hostname in chain_id_info.keys(): # Solo intentar actualizar en nodos que respondieron
             try:
                 ssh_client = paramiko.SSHClient()
                 ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                #full_hostname = hostname + '.local'
-                full_hostname = hostname
-                ip_address=get_ip_from_hostname(full_hostname)
-                ssh_client.connect(ip_address, username=pi_username, password=pi_password)
-
-                # Read chain_id from the Raspberry Pi
-                chain_id = read_chain_id(ssh_client, file_path)
-
-                if chain_id is not None:
-                    chain_id_info[full_hostname] = chain_id
-
-            finally:
+                ip_address = get_ip_from_hostname(hostname)
+                ssh_client.connect(ip_address, username=pi_username, password=pi_password, timeout=3)
+                update_chain_id(ssh_client, file_path, new_chain_id)
                 ssh_client.close()
-
-    except Exception as e:
-        print(f"Error getting chain_id from Pis: {str(e)}")
-        return False
-
-    # Determine the maximum chain_id
-    max_chain_id = max(chain_id_info.values(), default=None)
-
-
-    if max_chain_id is not None:
-        # Calculate the new chain_id as maximum value + 1
-        new_chain_id = max_chain_id + 1
-        print(f"The new chain_id will be: {new_chain_id}")
-        hostname=get_hostname()
-
-        # Write the new chain_id to all Pis
-        try:
-            for hostname in pi_hostnames:
-                try:
-                    ssh_client = paramiko.SSHClient()
-                    ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                    #full_hostname = hostname + '.local'
-                    full_hostname = hostname
-                    print(f"Connecting to {full_hostname} with {pi_username}/{pi_password}")
-                    ip_adress=get_ip_from_hostname(full_hostname)
-                    ssh_client.connect(ip_adress, username=pi_username, password=pi_password)
-                    # Update chain_id on the Raspberry Pi
-                    update_chain_id(ssh_client, file_path, new_chain_id)
-
-                finally:
-                    ssh_client.close()
-
-            print("Successfully updated chain_id on all Pis.")
-            return True
-
-        except Exception as e:
-            print(f"Error updating chain_id on Pis: {str(e)}")
-            return False
-
-    else:
-        print("Failed to retrieve the maximum chain_id.")
-        return False
+            except Exception as e:
+                print(f"Could not update chain_id on {hostname}: {e}")
+        return True
+    return False
+    
+    
 #13) Function to read chain_id
 def read_chain_id(ssh_client, file_path):
     try:
